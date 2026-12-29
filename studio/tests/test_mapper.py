@@ -1,4 +1,4 @@
-"""The trace-event → SSE mapping (the public event surface), verified per event type. Pure — no server."""
+"""The trace-event → SSE mapping (the public event surface), verified per event type. Pure, no server."""
 
 from diff_sentry_studio.mapper import _worst_severity, to_event
 
@@ -14,8 +14,7 @@ def test_run_start_carries_models_source_and_baseline_count():
 
 
 def test_run_start_surfaces_the_atlas_rubric_hint():
-    # the run_start meta carries the ATLAS rubric skeleton; the created event surfaces a cheap hint
-    # (the full per-criterion facts arrive via the GET response, never streamed).
+    # the run_start meta carries the ATLAS rubric skeleton; the created event surfaces a cheap hint (the full per-criterion facts arrive via the GET response, never streamed).
     created = to_event({"type": "run_start", "payload": {"meta": {"rubric": [
         {"name": "verdict_resolves_change", "category": "TF", "weight": 1.0, "description": "d"},
         {"name": "tools_used_appropriately", "category": "TA", "weight": 1.0, "description": "d"},
@@ -25,7 +24,7 @@ def test_run_start_surfaces_the_atlas_rubric_hint():
 
 
 def test_run_start_rubric_hint_empty_when_absent():
-    # a legacy trace with no rubric in meta must not crash — empty hint
+    # a run_start whose meta carries no rubric (a run that failed before it was written) must not crash: empty hint
     created = to_event({"type": "run_start", "payload": {"meta": {}}})
     assert created["data"]["rubric"] == {"categories": [], "criteria": 0}
 
@@ -36,11 +35,20 @@ def test_main_step_is_a_plan_step():
 
 
 def test_sub_call_is_an_analyst_escalation_with_input_processed_keys():
-    # rlm-harness's sub-LM records input / processed / raw — NOT question/answer.
+    # rlm-harness's sub-LM records input / processed / raw, NOT question/answer.
     ev = to_event({"type": "sub_call", "payload": {"input": "does this reach a sink?", "processed": "yes"}})
     assert ev["event"] == "detection.analyst.escalation"
     assert ev["data"] == {"question": "does this reach a sink?", "answer": "yes"}
 
+
+
+def test_failed_sub_call_carries_its_error():
+    # A refused escalation records `error` and no answer; the feed must not render it as a success.
+    ev = to_event({"type": "sub_call", "payload": {
+        "input": "does this reach a sink?", "error": "APIConnectionError: refused", "cause": "endpoint"}})
+    assert ev["event"] == "detection.analyst.escalation"
+    assert ev["data"] == {"question": "does this reach a sink?", "answer": None,
+                          "error": "APIConnectionError: refused"}
 
 def test_scan_indicators_reports_count_and_worst_severity():
     ev = to_event({"type": "tool_call", "payload": {
@@ -63,11 +71,10 @@ def test_deep_classify_circuit_break_variant():
     assert ev["data"]["ok"] is False and ev["data"]["circuit_broken"] is True
 
 
-def test_deep_classify_endpoint_error_variant_has_no_ok_key():
-    # the endpoint-error shape records ONLY `error` — no `ok` key. `ok` must default to False, and the
-    # error must surface (regression guard on the mapper's payload tolerance).
+def test_deep_classify_endpoint_error_variant():
+    # the endpoint-error shape `deep_classify` records: `ok=False` and the error, which must surface
     ev = to_event({"type": "tool_call", "payload": {
-        "tool": "deep_classify", "args": {"findings": "…"}, "error": "ConnectTimeout"}})
+        "tool": "deep_classify", "args": {"findings": "…"}, "ok": False, "error": "ConnectTimeout"}})
     assert ev["data"]["ok"] is False and ev["data"]["error"] == "ConnectTimeout"
 
 
@@ -88,8 +95,7 @@ def test_skill_reads():
 def test_result_and_run_end_and_final():
     assert to_event({"type": "result", "payload": {}}) == {"event": "detection.result.done", "data": {}}
     assert to_event({"type": "run_end", "payload": {}})["event"] == "detection.run.completed"
-    # `final` is SKIPPED: a real trace holds both `final` and `run_end`, so mapping both would emit the
-    # terminal event twice (and the `final` copy before `result`). `run_end` is the sole terminal.
+    # `final` is SKIPPED: a real trace holds both `final` and `run_end`, so mapping both would emit the terminal event twice (and the `final` copy before `result`). `run_end` is the sole terminal.
     assert to_event({"type": "final", "payload": {}}) is None
 
 
@@ -98,8 +104,7 @@ def test_unknown_event_type_is_skipped():
 
 
 def test_unrecognized_tool_is_surfaced_with_its_scalar_fields():
-    # a rare/future tool must NOT be dropped from the feed — it surfaces as a generic `detection.tool`
-    # event carrying its short scalar fields (bulky raw/preview/spec/hits dropped).
+    # a rare/future tool must NOT be dropped from the feed; it surfaces as a generic `detection.tool` event carrying its short scalar fields (bulky raw/preview/spec/hits dropped).
     ev = to_event({"type": "tool_call", "payload": {
         "tool": "mystery_tool", "ok": True, "count": 3, "note": "did a thing",
         "raw": "x" * 5000, "hits": [{"id": "a"}], "args": {"region": "r"}}})

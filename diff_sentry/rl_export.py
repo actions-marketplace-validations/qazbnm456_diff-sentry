@@ -1,9 +1,6 @@
 """Export diff-sentry run traces as REWARD-FREE trajectory datasets.
 
-diff-sentry is the ROLLOUT source (rollout → reward → training), NOT the trainer. This module emits raw
-materials only: the trajectory splits (sft_turns / classifier / orchestrator), per-run intrinsic LABELS
-(verdict / signal / indicator counts — facts, never a reward), and per-run objective METRICS. No reward
-scalar is attached (`reward=None` to rlm-harness's exporters); reward/credit-assignment/GRPO live elsewhere.
+diff-sentry is the ROLLOUT source (rollout → reward → training), NOT the trainer. This module emits raw materials only: the trajectory splits (sft_turns / classifier / orchestrator), per-run intrinsic LABELS (verdict / signal / indicator counts; facts, never a reward), and per-run objective METRICS. No reward scalar is attached (`reward=None` to rlm-harness's exporters); reward/credit-assignment/GRPO live elsewhere.
 
 Usage: python -m diff_sentry.rl_export "traces/*.jsonl" dataset.json
 """
@@ -15,6 +12,7 @@ import json
 import sys
 
 from rlm_harness.dataset import export_actions, export_sft_turns, run_label_bundle
+from rlm_harness.provenance import run_corrections
 from rlm_harness.trace import group_by_run, load_events
 
 # The second-stage classifier is reached through exactly this tool; every OTHER tool is the PLANNER's own.
@@ -27,6 +25,13 @@ def _meta(events: list[dict]) -> dict:
         if e.get("type") == "run_start":
             return e.get("payload", {}).get("meta") or {}
     return {}
+
+
+def analyst_counts(events: list[dict]) -> tuple[int, int]:
+    """(answered, failed) analyst escalations: `answered` got a response; `failed` were refused by the provider (rlm-harness records them as a `sub_call` with `cause="endpoint"`)."""
+    subs = [e for e in events if e["type"] == "sub_call"]
+    failed = sum(1 for e in subs if e["payload"].get("cause") == "endpoint")
+    return len(subs) - failed, failed
 
 
 def _resolve_max_iterations(events: list[dict]) -> int:
@@ -42,36 +47,35 @@ def load_runs(*trace_paths: str) -> dict[str, list[dict]]:
 
 
 def run_labels(events: list[dict]) -> dict:
-    """Intrinsic OUTCOME labels for one run — facts, NOT a reward. Derived from the ASSEMBLED verdict so
-    `signal` reads the deterministic union (never the planner's self-report).
+    """Intrinsic OUTCOME labels for one run: facts, NOT a reward. Derived from the ASSEMBLED verdict so `signal` reads the deterministic union (never the planner's self-report).
 
-    `inconclusive` is a reward-free NEGATIVE OUTCOME fact (mirroring the clean-negative idea): True when
-    the finalized run reached the sanctioned insufficient-evidence outcome — the planner submitted
-    `inconclusive`, or the normalized change carried no groundable content (the response backstop). It is
-    a FACT for a downstream trainer to weigh, never a score."""
+    `inconclusive` is a reward-free NEGATIVE OUTCOME fact: True when the finalized run's response is `inconclusive`: the planner submitted `inconclusive`, or the response overrode its verdict (`normalize.outcome_override`: an empty verdict, or a confident one on a change with no groundable content). It is a FACT for a downstream trainer to weigh, never a score."""
     from .assemble import verdict_from_events
-    from .normalize import has_groundable_content
+    from .normalize import outcome_override
     from .schema import INCONCLUSIVE_VERDICT
 
     assembled = verdict_from_events(events)
     if assembled is None:
         return {"verdict": "none", "signal": False, "indicator_count": 0,
-                "max_indicator_severity": "info", "cited_unknown": 0, "inconclusive": False}
+                "max_indicator_severity": "info", "floor_indicator_severity": "info", "cited_unknown": 0,
+                "inconclusive": False}
     ev = _meta(events).get("event")
-    groundable = has_groundable_content(ev) if isinstance(ev, str) else True
-    inconclusive = (assembled.verdict or "").strip().lower() == INCONCLUSIVE_VERDICT or not groundable
+    inconclusive = ((assembled.verdict or "").strip().lower() == INCONCLUSIVE_VERDICT
+                    or outcome_override(assembled.verdict, ev if isinstance(ev, str) else None) is not None)
     return {
         "verdict": assembled.verdict,
         "signal": bool(assembled.signal),
         "indicator_count": len(assembled.indicators),
         "max_indicator_severity": assembled.max_indicator_severity,
+        # The highest GROUNDED severity, what `signal` read; equal to the max for a trace without planner text.
+        "floor_indicator_severity": assembled.floor_indicator_severity,
         "cited_unknown": len(assembled.cited_unknown_ids),
         "inconclusive": bool(inconclusive),
     }
 
 
 def run_metrics(events: list[dict]) -> dict:
-    """Objective EFFORT metrics — the raw material a trainer shapes into a reward. Facts, never a score."""
+    """Objective EFFORT metrics: the raw material a trainer shapes into a reward. Facts, never a score."""
     def _tool(name: str) -> list[dict]:
         return [e for e in events if e["type"] == "tool_call" and e["payload"].get("tool") == name]
 
@@ -79,12 +83,14 @@ def run_metrics(events: list[dict]) -> dict:
     dc = _tool(CLASSIFIER_TOOL)
     steps = sum(1 for e in events if e["type"] == "main_step")
     ts = [e["ts"] for e in events if isinstance(e.get("ts"), (int, float))]
+    answered, failed = analyst_counts(events)
     return {
         "steps": steps,
         "scan_calls": len(_tool("scan_indicators")),
         "deep_classify_calls": sum(1 for g in dc if not g["payload"].get("circuit_broken")),
         "deep_classify_circuit_breaks": sum(1 for g in dc if g["payload"].get("circuit_broken")),
-        "analyst_calls": sum(1 for e in events if e["type"] == "sub_call"),
+        "analyst_calls": answered,
+        "analyst_failures": failed,
         "fetches": len(_tool("fetch_url")),
         "skill_reads": len(_tool("read_skill")),
         "elapsed_s": round(max(ts) - min(ts), 3) if len(ts) >= 2 else None,
@@ -93,14 +99,10 @@ def run_metrics(events: list[dict]) -> dict:
 
 
 def rubric_signal(events: list[dict]) -> dict:
-    """The ATLAS rubric surface for one run — the fixed rubric + its deterministic per-criterion FACTS.
+    """The ATLAS rubric surface for one run: the fixed rubric + its deterministic per-criterion FACTS.
     All LABELS: a downstream trainer computes dᵢ∈[0,1] and aggregates; this service never does.
 
-    The reported `rubric` is the EFFECTIVE one — the run_start-meta rubric, or the constant
-    `default_rubric()` for a legacy trace that carries none — so it always names the SAME criteria
-    `criteria_facts` was computed against (no orphan facts). The `rubric` import is LAZY: it keeps
-    rl_export's module top unchanged and can't form a load-time cycle (rubric.trace_facts calls back into
-    THIS module, also lazily)."""
+    The reported `rubric` is the EFFECTIVE one: the run_start-meta rubric, or the constant `default_rubric()` for a trace that carries none, so it always names the SAME criteria `criteria_facts` was computed against (no orphan facts). The `rubric` import is LAZY so it can't form a load-time cycle (rubric.trace_facts calls back into THIS module, also lazily)."""
     from .rubric import criteria_facts, default_rubric, rubric_from_meta
 
     rubric = rubric_from_meta(events).criteria or default_rubric().criteria
@@ -111,13 +113,9 @@ def rubric_signal(events: list[dict]) -> dict:
 
 
 def export_dataset(runs: dict[str, list[dict]]) -> dict:
-    """Build the REWARD-FREE trajectory bundle. Two things map to a SEPARATE model: the `classifier`
-    (SINGLE-TURN findings→verdict records) and the ORCHESTRATOR (the RLM root, ONE multi-turn policy —
-    `sft_turns` for SFT, `actions`/`export_rl` for RL). Records carry `reward=None`.
+    """Build the REWARD-FREE trajectory bundle. Two things map to a SEPARATE model: the `classifier` (SINGLE-TURN findings→verdict records) and the ORCHESTRATOR (the RLM root, ONE multi-turn policy: `sft_turns` for SFT, `actions`/`export_rl` for RL). Records carry `reward=None`.
 
-    `labels` (intrinsic outcome — verdict/signal/…), `metrics` (objective effort), and `rubric_signal`
-    (the ATLAS 4-category decomposition + deterministic per-criterion facts, a re-lens over labels/metrics)
-    are the three per-run LABEL surfaces — all reward-free."""
+    `labels` (intrinsic outcome: verdict/signal/…), `metrics` (objective effort), and `rubric_signal` (the ATLAS 4-category decomposition + deterministic per-criterion facts, a re-lens over labels/metrics) are the three per-run LABEL surfaces, all reward-free; `corrections` (the kit's `run_corrections`) rides beside them as a fourth, the facts a trainer filters targets on."""
     actions = export_actions(runs, reward=None)
     tool_acts = [a for a in actions if a["kind"] == "tool"]
     classifier = [a for a in tool_acts
@@ -128,12 +126,10 @@ def export_dataset(runs: dict[str, list[dict]]) -> dict:
         "orchestrator_tools": [a for a in tool_acts if a.get("tool") != CLASSIFIER_TOOL],
         "planner": [a for a in actions if a["kind"] == "planner"],
         "sft_turns": export_sft_turns(runs),
-        # The three per-run LABEL surfaces ride via rlm-harness's shared run_label_bundle (the canonical
-        # {surface: {run_id: fn(events)}} seam) — one bundle shape across consumers, and `reward` is a
-        # refused surface name (it raises), so the reward-free invariant is structural at the transport.
-        # Output is byte-identical to the old comprehensions. `rubric_signal` is the ATLAS 4-category
-        # (TF/TA/TG/PA) rubric + per-criterion deterministic facts (reward-free LABELS).
-        **run_label_bundle(runs, labels=run_labels, metrics=run_metrics, rubric_signal=rubric_signal),
+        # The per-run LABEL surfaces ride via rlm-harness's shared run_label_bundle (the canonical {surface: {run_id: fn(events)}} seam): one bundle shape across consumers, and `reward` is a refused surface name (it raises), so the reward-free invariant is structural at the transport.
+        # `corrections`: what rejected or changed the planner's output in each run (the kit's `run_corrections`: every rejected SUBMIT, under diff-sentry's refusal codes or the kit's `submit_*` ones, the response overrides, and the adapter repairs the kit derives), with the checks that say a run was looked at.
+        **run_label_bundle(runs, labels=run_labels, metrics=run_metrics, rubric_signal=rubric_signal,
+                           corrections=run_corrections),
     }
 
 

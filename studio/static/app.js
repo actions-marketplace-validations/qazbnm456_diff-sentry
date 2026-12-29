@@ -1,7 +1,4 @@
-/* diff-sentry-studio frontend — the detection console. Zero-build vanilla JS. Reads window.ReplayCore,
-   window.RunCore, window.Trajectory (loaded before this). See DESIGN.md for the visual contract. The
-   load-bearing rule (§2): the card frame is keyed to the DERIVED state (signal + evidence severity), NOT
-   the planner's verdict — a verdict can be skewed by an injection; the evidence cannot. */
+/* diff-sentry-studio frontend: the detection console. Zero-build vanilla JS. Reads window.ReplayCore, window.RunCore, window.Trajectory (loaded before this). See DESIGN.md for the visual contract. The load-bearing rule (§2): the card frame is keyed to the DERIVED state (signal + evidence severity), NOT the planner's verdict; a verdict can be skewed by an injection; the evidence cannot. */
 (function () {
   "use strict";
   const $ = (s) => document.querySelector(s);
@@ -10,7 +7,7 @@
   const sevRank = (s) => { const i = SEV.indexOf(String(s || "").toLowerCase()); return i < 0 ? -1 : i; };
   const fmtBytes = (n) => n == null ? "" : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
   const formatElapsed = (s) => { if (s == null) return ""; s = Math.round(s); const m = Math.floor(s / 60), r = s % 60; return m ? `${m}m ${String(r).padStart(2, "0")}s` : `${r}s`; };
-  const tint = (s) => esc(s);   // diff-sentry REPL code is Python/JSON — escape only (no YAML highlighter)
+  const tint = (s) => esc(s);   // diff-sentry REPL code is Python/JSON: escape only (no YAML highlighter)
   const _linkify = (s) => /^https?:\/\//.test(s) ? `<a href="${esc(s)}" target="_blank" rel="noopener">${esc(s)} ↗</a>` : esc(s);
 
   const ICONS = {
@@ -52,20 +49,18 @@
   }
 
   // ── live feed rows ──────────────────────────────────────────────────────
-  // The feed shows ACTIONS only, in BOTH live and replay. `detection.plan.step` (planner reasoning) and
-  // `detection.result.done` are deliberately absent — reasoning lives in the Trajectory drawer, and an
-  // unmapped event falls through `FEED[event] || (() => null)` to no row (never a stuck skeleton).
+  // The feed shows ACTIONS only, in BOTH live and replay. `detection.plan.step` (planner reasoning) and `detection.result.done` are deliberately absent: reasoning lives in the Trajectory drawer, and an unmapped event falls through `FEED[event] || (() => null)` to no row (never a stuck skeleton).
   const FEED = {
     "detection.scan": (d) => ({ icon: "scan", fam: `sev-${d.worst || "info"}`, label: "Scan", meta: `${d.n || 0} hit${d.n === 1 ? "" : "s"}${d.worst ? " · " + d.worst : ""}` }),
     "detection.classify": (d) => ({ icon: "classify", fam: d.circuit_broken || d.error ? "fam-bad" : (d.ok ? "fam-ok" : "fam-warn"),
       label: d.circuit_broken ? "Deep classify · circuit broke" : d.error ? "Deep classify · error" : "Deep classify",
       meta: d.verdict ? `${d.verdict}${d.confidence != null ? " " + d.confidence : ""}` : (d.error || "") }),
-    "detection.analyst.escalation": (d) => ({ icon: "analyst", fam: "fam-analyst", label: "Ask analyst", detail: d.question, reason: true }),
+    "detection.analyst.escalation": (d) => ({ icon: "analyst", fam: d.error ? "fam-bad" : "fam-analyst",
+      label: d.error ? "Ask analyst failed" : "Ask analyst", detail: d.error || d.question, reason: true }),
     "detection.fetch": (d) => ({ icon: "fetch", fam: d.ok ? "fam-signal" : "fam-bad", label: d.ok ? "Fetch" : "Fetch failed",
       meta: d.status != null ? `${d.status}${d.bytes != null ? " · " + fmtBytes(d.bytes) : ""}` : "", detail: d.ok ? d.url : d.note }),
     "detection.skill.read": (d) => ({ icon: "skill", fam: "fam-skill", label: "Read skill", meta: d.name }),
-    // An unrecognized tool: a generic row (never dropped from the feed). Its short scalar fields ride the
-    // Trajectory drawer; the feed shows the tool name + ok state.
+    // An unrecognized tool: a generic row (never dropped from the feed). Its short scalar fields ride the Trajectory drawer; the feed shows the tool name + ok state.
     "detection.tool": (d) => ({ icon: "tool", fam: d.ok === false ? "fam-bad" : "fam-tool",
       label: d.tool || "Tool", meta: d.ok == null ? "" : (d.ok ? "ok" : "failed") }),
     "detection.run.created": () => ({ icon: "flag", fam: "fam-signal", label: "Classification started" }),
@@ -82,15 +77,14 @@
     if (atBottom) feedEl.scrollTop = feedEl.scrollHeight;
   }
 
-  // ── derived state (§2 — the frame alloy is keyed to EVIDENCE, not the verdict) ──
+  // ── derived state (§2: the frame alloy is keyed to EVIDENCE, not the verdict) ──
   function deriveState(r) {
     const status = r.status || "";
     if (status === "failed" || status === "inconclusive" || !r.verdict) return { key: "iron", head: status === "failed" ? "REFUSAL" : "INCONCLUSIVE" };
-    const hardEvidence = sevRank(r.max_indicator_severity) >= sevRank("high");
+    const hardEvidence = sevRank(r.floor_indicator_severity) >= sevRank("high");
     if (r.signal && hardEvidence) return { key: "alert", head: "ALERT" };
     if (r.signal) return { key: "amber", head: "FLAGGED" };
-    // No signal, but the planner did NOT clear it (e.g. a narrowed DS_EMIT_ON leaves a `suspicious`
-    // verdict sub-threshold). Green CLEAR would contradict the verdict chip — amber "NOTED", no signal.
+    // No signal, but the planner did NOT clear it (e.g. a narrowed DS_EMIT_ON leaves a `suspicious` verdict sub-threshold). Green CLEAR would contradict the verdict chip; amber "NOTED", no signal.
     if (r.verdict !== "benign") return { key: "amber", head: "NOTED" };
     return { key: "clear", head: "CLEAR" };   // §2: clear only when !signal AND verdict benign
   }
@@ -109,9 +103,7 @@
     const st = deriveState(r);
     const isRefusal = st.key === "iron";
     const hasChange = !!(r.source && (r.source.repo || r.source.number)) || (CURRENT._change);
-    // ONE page-height alloy card (frame = derived state, MF3), three views behind the top-right
-    // switch, in triage order: VERDICT → INDICATORS (always reachable, even on a refusal — the
-    // evidence outlives the self-report) → CHANGE (when the run carries one; never on a refusal).
+    // ONE page-height alloy card (frame = derived state, MF3), three views behind the top-right switch, in triage order: VERDICT → INDICATORS (always reachable, even on a refusal: the evidence outlives the self-report) → CHANGE (when the run carries one; never on a refusal).
     const views = [["verdict", "Verdict"], ["indicators", "Indicators"]];
     if (!isRefusal && hasChange) views.push(["change", "Change"]);
     if (!views.some(([v]) => v === stageView)) stageView = "verdict";
@@ -162,8 +154,7 @@
     } else if (plan.kind === "body") {
       diff = `<div class="diff-well"><span class="diff-line ctx">${esc(change.body)}</span></div>`;
     } else if (plan.kind === "trace") {
-      // A pr/issue (or replayed) run — the diff never reaches the client. This is the run's OWN
-      // `run_start` event from /iterations: the exact normalized untrusted content the planner saw.
+      // A pr/issue (or replayed) run: the diff never reaches the client. This is the run's OWN `run_start` event from /iterations: the exact normalized untrusted content the planner saw.
       diff = `<div class="diff-well"><span class="diff-line ctx">${esc(CURRENT._traceChange)}</span></div>`;
     } else if (plan.kind === "loading") {
       if (plan.fetch) fetchTraceChange(CURRENT);
@@ -176,7 +167,7 @@
     return `<div class="change-src">${srcLine}</div>${diff}`;
   }
   async function fetchTraceChange(r) {
-    r._traceChange = null;   // in flight — planChangeView won't refire while pending
+    r._traceChange = null;   // in flight; planChangeView won't refire while pending
     try {
       const resp = await fetch(`/v1/runs/${encodeURIComponent(r.id || currentRunId)}/iterations`);
       if (resp.ok) {
@@ -214,14 +205,14 @@
   function renderModules(r) {
     const p = r.process || {};
 
-    // Show the run's OWN step count unclamped — clamping to CONFIG.max_iterations (today's env) would
-    // falsify a replayed run recorded under a different cap. Cap-hit is authoritative from `process`.
+    // Show the run's OWN step count unclamped; clamping to CONFIG.max_iterations (today's env) would falsify a replayed run recorded under a different cap. Cap-hit is authoritative from `process`.
     const steps = p.steps != null ? String(p.steps) : "—";
+    const analyst = RunCore.analystStat(p);
     const stats = [
       ["steps", steps, p.hit_iteration_cap ? "warn" : ""],
       ["scans", p.scan_calls != null ? p.scan_calls : "—", ""],
       ["deep-classify", p.deep_classify_calls != null ? p.deep_classify_calls : "—", p.deep_classify_circuit_breaks ? "warn" : ""],
-      ["analyst", p.analyst_calls != null ? p.analyst_calls : "—", p.analyst_calls ? "analyst" : ""],
+      ["analyst", analyst.value, analyst.cls],
     ].map(([l, v, c]) => `<div class="stat ${c}"><div class="sv">${esc(v)}</div><div class="sl">${l}</div></div>`).join("");
 
     const techs = (r.techniques || []).map((t) => `<span class="tchip">${esc(t)}</span>`).join("");
@@ -233,10 +224,11 @@
         `<div class="emit-note">The studio does not POST — this is the payload the host-side emitter would send.</div>`
       : `<div class="siem-off">no signal — below the emit threshold and the evidence floor</div>`;
 
-    // Telemetry first — the run's signature sits top-right, the family convention across the consoles.
+    // Telemetry first: the run's signature sits top-right, the family convention across the consoles.
     metaEl.innerHTML =
       module("Run telemetry", `<div class="headline">${esc(formatElapsed(p.elapsed_s) || "—")}</div><div class="stat-grid">${stats}</div>` +
-        (p.hit_iteration_cap ? `<span class="flag-chip">hit iteration cap</span>` : "")) +
+        (p.hit_iteration_cap ? `<span class="flag-chip">hit iteration cap</span>` : "") +
+        (analyst.refused ? `<span class="flag-chip">${analyst.refused} analyst escalation${analyst.refused > 1 ? "s" : ""} refused</span>` : "")) +
       module("Verdict detail", (r.rationale ? `<div class="prose">${esc(r.rationale)}</div>` : "") +
         (techs ? `<div class="chips">${techs}</div>` : "") + (suspects ? `<div class="ind-group-label">suspect files</div><div class="chips">${suspects}</div>` : "") +
         (fabs ? `<div class="ind-group-label">fabricated citations</div><div class="chips">${fabs}</div>` : "")) +
@@ -248,9 +240,7 @@
     return `<div class="module"><div class="module-cap"></div><div class="module-head">${esc(label)}</div><div class="module-body">${body}</div></div>`;
   }
 
-  // The ATLAS rubric module — the run's reward-free TF/TA/TG/PA LABELS. Each criterion shows the
-  // deterministic FACTS re-lensed from the trace (never a score/verdict; the trainer scores dᵢ). Guarded:
-  // a legacy response with no `rubric` field renders nothing.
+  // The ATLAS rubric module: the run's reward-free TF/TA/TG/PA LABELS. Each criterion shows the deterministic FACTS re-lensed from the trace (never a score/verdict; the trainer scores dᵢ). Guarded: a response with no `rubric` (a screened one) renders nothing.
   function fmtFact(v) {
     if (Array.isArray(v)) return v.length ? v.join(", ") : "—";
     if (v === null || v === undefined) return "—";
@@ -267,8 +257,7 @@
         ? `<div class="rub-facts">${facts.map(([k, v]) =>
             `<span class="rub-fact"><span class="rk">${esc(k)}</span><span class="rv">${esc(fmtFact(v))}</span></span>`).join("")}</div>`
         : `<div class="rub-facts empty">no facts observed</div>`;
-      // the category class sits on `.rub-crit` so its `--rc` accent inherits to BOTH the left rule
-      // (`.rub-crit` border) and the badge child — CSS custom props inherit downward only.
+      // the category class sits on `.rub-crit` so its `--rc` accent inherits to BOTH the left rule (`.rub-crit` border) and the badge child; CSS custom props inherit downward only.
       return `<div class="rub-crit cat-${catCls}"><div class="rub-crit-head">` +
         `<span class="cat-badge">${esc(c.category)}</span>` +
         `<span class="rub-name">${esc(c.criterion)}</span></div>` +
@@ -280,13 +269,19 @@
       `<div class="module-body"><div class="rub-list">${rubric.criteria.map(crit).join("")}</div></div></div>`;
   }
   function siemPayload(r) {
-    // Mirror emit.signal_payload field-for-field — the console claims this is what the host-side emitter
-    // would POST, so it must not drop fields the real payload carries.
+    // Mirror emit.signal_payload field-for-field: the console claims this is what the host-side emitter would POST, so it must not drop fields the real payload carries.
+    const grounded = (h) => h.grounded === true;
+    const hits = (r.indicators || []).slice()
+      .sort((a, b) => (grounded(b) - grounded(a)) || (sevRank(b.severity) - sevRank(a.severity)))
+      .slice(0, 100);                                        // emit._MAX_SIGNAL_INDICATORS
     return {
-      run_id: r.id, source: r.source || {}, verdict: r.verdict, confidence: r.confidence,
+      run_id: r.id, stage: "final", source: r.source || {}, verdict: r.verdict, confidence: r.confidence,
       recommended_action: r.recommended_action, max_indicator_severity: r.max_indicator_severity,
+      floor_indicator_severity: r.floor_indicator_severity,
       techniques: r.techniques, suspect_files: r.suspect_files, summary: r.summary,
-      indicators: (r.indicators || []).map((h) => ({ id: h.id, rule: h.rule, severity: h.severity, title: h.title, location: h.location })),
+      indicators: hits.map((h) => ({ id: h.id, rule: h.rule, severity: h.severity, title: h.title, location: h.location, grounded: grounded(h) })),
+      indicator_count: (r.indicators || []).length,
+      ...(r.artifact ? { artifact: r.artifact } : {}),     // a release's or image's identity; absent for a PR or issue
     };
   }
 
@@ -321,8 +316,7 @@
   async function classify(overwrite) {
     const req = currentRequest();
     if (!req) return;
-    // Reset FIRST: only a pasted payload is held client-side for the Change view. Without this reset a
-    // pr/issue run (whose files live server-side) would render the PREVIOUS paste's diff under its source.
+    // Reset FIRST: only a pasted payload is held client-side for the Change view. Without this reset a pr/issue run (whose files live server-side) would render the PREVIOUS paste's diff under its source.
     CURRENT_CHANGE = null;
     if (req.mode === "classify" && req.payload) CURRENT_CHANGE = req.payload;
     feedEl.innerHTML = ""; showSkeleton(); traj.reset(); setBusy(true);
@@ -336,13 +330,12 @@
     } catch (e) { err = e; }
     setBusy(false);
     const plan = RunCore.planTerminal(err, finalStatus);
-    if (plan.stage === "existing") {   // 409 — a finalized run owns this id
+    if (plan.stage === "existing") {   // 409: a finalized run owns this id
       if (confirm(`A finalized run already exists for this change. Replace it?`)) return classify(true);
       showEmpty(); return;
     }
     if (plan.stage === "failed") { feedError(err); renderResult({ status: "failed", refusal: { reason: "stream_error", detail: err && (err.detail || err.message) } }); return; }
-    // clean end: the completed event carried the raw response; re-GET for the trace-derived
-    // cited_unknown_ids augmentation (the fabrication tell the envelope omits — see /v1/runs/{id}).
+    // clean end: the completed event carried the raw response; re-GET for the trace-derived cited_unknown_ids augmentation (the fabrication tell the envelope omits; see /v1/runs/{id}).
     if (finalResp) {
       let full = finalResp;
       try { const g = await fetch(`/v1/runs/${encodeURIComponent(currentRunId)}`); if (g.ok) full = await g.json(); } catch (_) {}

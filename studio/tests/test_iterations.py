@@ -1,4 +1,4 @@
-"""The trajectory breakdown + the re-derived fabrication tell — pure over the trace, no server."""
+"""The trajectory breakdown + the re-derived fabrication tell: pure over the trace, no server."""
 
 from diff_sentry_studio.iterations import build_iterations, cited_unknown_ids
 
@@ -43,8 +43,7 @@ def test_scan_hits_carry_evidence_and_decoded_for_the_indicators_view():
 
 
 def test_cited_unknown_ids_flags_only_uncorroborated_citations():
-    # the planner cited ind-a (baseline), ind-b (a scan hit), and ind-ghost (no recorded hit). Only the
-    # ghost is a fabrication tell — re-derived from the trace because DetectionResponse omits it.
+    # the planner cited ind-a (baseline), ind-b (a scan hit), and ind-ghost (no recorded hit). Only the ghost is a fabrication tell, re-derived from the trace because DetectionResponse omits it.
     assert cited_unknown_ids(_trace()) == ["ind-ghost"]
 
 
@@ -65,7 +64,7 @@ def test_unrecognized_tool_surfaces_its_scalar_fields():
 
 
 def test_per_turn_timing_off_when_main_steps_cluster():
-    # older-style trace: main_steps flushed at finalize (ts cluster) → no per-turn timing, no fake durations
+    # main_steps flushed at finalize (ts cluster) → no per-turn timing, no fake durations
     trace = [{"type": "run_start", "step_id": 0, "ts": 1.0, "payload": {"meta": {}}},
              {"type": "main_step", "step_id": 1, "ts": 9.0, "payload": {"turn": 0, "reasoning": "a"}},
              {"type": "main_step", "step_id": 2, "ts": 9.0, "payload": {"turn": 1, "reasoning": "b"}}]
@@ -75,12 +74,11 @@ def test_per_turn_timing_off_when_main_steps_cluster():
 
 
 def test_tool_duration_prefers_the_kits_measured_time_over_the_gap():
-    # rlm-harness >= 1.8.3 times every call: a 0.3 ms scan must not be shown as the 2 s planner turn
-    # before it (the gap since the previous live event). An older trace without the field keeps the gap.
+    # rlm-harness times every call (`duration_s`): a 0.3 ms scan must not be shown as the 2 s planner turn before it (the gap since the previous live event). A call the kit did not time keeps the gap.
     base = [{"type": "run_start", "step_id": 0, "ts": 1.0, "payload": {"meta": {}}}]
     timed = base + [{"type": "tool_call", "step_id": 1, "ts": 3.0, "payload": {
         "tool": "scan_indicators", "args": {"region": "r"}, "hits": [], "duration_s": 0.000258}}]
-    legacy = base + [{"type": "tool_call", "step_id": 1, "ts": 3.0, "payload": {
+    untimed = base + [{"type": "tool_call", "step_id": 1, "ts": 3.0, "payload": {
         "tool": "scan_indicators", "args": {"region": "r"}, "hits": []}}]
     assert build_iterations(timed)["timeline"][0]["duration_s"] == 0.000258
-    assert build_iterations(legacy)["timeline"][0]["duration_s"] == 2.0
+    assert build_iterations(untimed)["timeline"][0]["duration_s"] == 2.0

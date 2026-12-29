@@ -1,5 +1,4 @@
-/* Unit tests for the pure run-driver core (run: `node tests/run-core.test.js`). Node 16 lacks the
-   built-in test runner, so this is a tiny assert-based harness that exits non-zero on any failure. */
+/* Unit tests for the pure run-driver core (run: `node tests/run-core.test.js`). Node 16 lacks the built-in test runner, so this is a tiny assert-based harness that exits non-zero on any failure. */
 "use strict";
 const assert = require("assert");
 const RC = require("../static/run-core.js");
@@ -58,6 +57,19 @@ test("a gone trace or an empty event is TERMINAL, never an infinite loading", ()
 });
 test("a transient fetch failure is its own honest terminal state — never claimed as a gone trace", () => {
   assert.equal(RC.planChangeView(null, { error: true }).kind, "error");
+});
+
+// ---- analystStat: refused escalations are flagged ----
+test("answered escalations only → violet tile, no refused chip", () => {
+  assert.deepStrictEqual(RC.analystStat({ analyst_calls: 2, analyst_failures: 0 }),
+    { value: "2", cls: "analyst", refused: 0 });
+});
+test("a refused escalation → amber tile + refused count, even with zero answered", () => {
+  assert.deepStrictEqual(RC.analystStat({ analyst_calls: 0, analyst_failures: 1 }),
+    { value: "0", cls: "warn", refused: 1 });
+});
+test("no process block → a dash, never a fake zero", () => {
+  assert.deepStrictEqual(RC.analystStat({}), { value: "—", cls: "", refused: 0 });
 });
 
 console.log(failed ? "\n" + failed + " test(s) FAILED" : "\nall passing");
